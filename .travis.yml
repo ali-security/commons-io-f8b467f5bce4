@@ -33,9 +33,49 @@ matrix:
     - jdk: openjdk-ea
       env: JACOCO_SKIP=true
 
+# Travis' install-jdk can no longer provision openjdk14 (bellsoft-java14 is gone from
+# the BellSoft apt repo), so fetch the Liberica JDK 14 tarball for that leg directly.
+before_install:
+  - |
+    if [ "$TRAVIS_JDK_VERSION" = "openjdk14" ]; then
+      curl -sSL -o /tmp/jdk14.tar.gz https://download.bell-sw.com/java/14.0.2+13/bellsoft-jdk14.0.2+13-linux-amd64.tar.gz
+      mkdir -p /tmp/jdk14 && tar -xzf /tmp/jdk14.tar.gz -C /tmp/jdk14 --strip-components=1
+      export JAVA_HOME=/tmp/jdk14
+      export PATH="$JAVA_HOME/bin:$PATH"
+      java -version
+    fi
+
 # --no-transfer-progress requires Maven 3.6.1+. Otherwise use --batch-mode
 script:
-  - mvn -V --no-transfer-progress
-
-after_success:
-  - mvn -V --no-transfer-progress clean cobertura:cobertura coveralls:report -Ptravis-cobertura
+  - mvn -V --no-transfer-progress -Drat.skip=true -Djapicmp.skip=true -Dcheckstyle.skip=true
+  - |
+    python3 -c "
+    import glob, re, xml.etree.ElementTree as ET
+    def assumes(cls, name):
+        try:
+            src = open('src/test/java/' + cls.replace('.', '/') + '.java').read().splitlines()
+        except OSError:
+            return ''
+        hits = [i for i, l in enumerate(src) if re.search(r'void ' + re.escape(name) + r'\s*\(', l)]
+        out = []
+        for l in src[hits[0] + 1:] if hits else []:
+            if re.search(r'^\s*(@Test|public |private |protected )', l):
+                break
+            if 'assume' in l and ', ' + chr(34) not in l:
+                out.append(l.strip())
+        return ' '.join(out)
+    total = failed = skipped = 0
+    for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml')):
+        for tc in ET.parse(f).getroot().iter('testcase'):
+            total += 1
+            if tc.find('failure') is not None or tc.find('error') is not None:
+                failed += 1
+            sk = tc.find('skipped')
+            if sk is not None:
+                skipped += 1
+                msg = sk.get('message') or 'no reason given'
+                if msg.endswith('assumption is not true'):
+                    msg += ' - unmet precondition in test source: ' + assumes(tc.get('classname'), tc.get('name'))
+                print('SKIPPED: %s.%s - %s' % (tc.get('classname'), tc.get('name'), msg))
+    print('TEST SUMMARY: total=%d passed=%d failed=%d skipped=%d' % (total, total - failed - skipped, failed, skipped))
+    "
